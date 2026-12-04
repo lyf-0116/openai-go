@@ -198,7 +198,8 @@ func TestVectorStoreFileBatchHelperConcurrentUploads(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx := context.WithValue(context.Background(), vectorBatchContextKey{}, "kept")
 		started := make(chan string, 2)
-		release := make(chan struct{})
+		releaseAlpha := make(chan struct{})
+		releaseBeta := make(chan struct{})
 		done := make(chan vectorBatchResult, 1)
 		var mu sync.Mutex
 		var completedUploads int
@@ -216,7 +217,14 @@ func TestVectorStoreFileBatchHelperConcurrentUploads(t *testing.T) {
 					return nil, err
 				}
 				started <- contents
-				<-release
+				// Deliberately reverse completion order: beta is input index 1
+				// and is released first; alpha is input index 0 and finishes last.
+				switch contents {
+				case "alpha":
+					<-releaseAlpha
+				case "beta":
+					<-releaseBeta
+				}
 				mu.Lock()
 				completedUploads++
 				mu.Unlock()
@@ -250,7 +258,9 @@ func TestVectorStoreFileBatchHelperConcurrentUploads(t *testing.T) {
 		if got := len(started); got != 2 {
 			t.Errorf("concurrent uploads started = %d, want 2", got)
 		}
-		close(release)
+		close(releaseBeta)
+		synctest.Wait()
+		close(releaseAlpha)
 		result := <-done
 		if result.err != nil {
 			t.Fatal(result.err)
@@ -267,13 +277,9 @@ func TestVectorStoreFileBatchHelperConcurrentUploads(t *testing.T) {
 		if !slices.Equal(contents, []string{"alpha", "beta"}) {
 			t.Errorf("uploaded contents = %v", contents)
 		}
-		if len(createdIDs) != 4 || !slices.Equal(createdIDs[:2], existingIDs) {
-			t.Fatalf("batch file IDs = %v, want existing IDs first", createdIDs)
-		}
-		uploadedIDs := slices.Clone(createdIDs[2:])
-		slices.Sort(uploadedIDs)
-		if !slices.Equal(uploadedIDs, []string{"file_alpha", "file_beta"}) {
-			t.Errorf("uploaded file IDs = %v", uploadedIDs)
+		wantIDs := []string{"file_existing_1", "file_existing_2", "file_alpha", "file_beta"}
+		if !slices.Equal(createdIDs, wantIDs) {
+			t.Fatalf("batch file IDs = %v, want slot order %v even though beta completed before alpha", createdIDs, wantIDs)
 		}
 		if !slices.Equal(stages, []string{"create", "poll"}) {
 			t.Errorf("request stages after uploads = %v", stages)
@@ -355,58 +361,72 @@ func TestVectorStoreFileBatchHelperEmptyFiles(t *testing.T) {
 	}
 }
 
-func TestVectorStoreFileBatchHelperCancelsFailedUploads(t *testing.T) {
+func TestVectorStoreFileBatchHelperPartialFailureRollsBackFailedSlot(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		failure := errors.New("synthetic upload failure")
 		releaseFailure := make(chan struct{})
-		releaseOther := make(chan struct{})
+		releaseGood := make(chan struct{})
 		started := make(chan string, 2)
 		done := make(chan vectorBatchResult, 1)
+		ctx := context.WithValue(context.Background(), vectorBatchContextKey{}, "kept")
+		var createdIDs []string
 		service := vectorBatchService(func(req *http.Request) (*http.Response, error) {
 			stage, err := vectorBatchStage(req)
 			if err != nil {
 				return nil, err
 			}
-			if stage != "upload" {
-				return nil, fmt.Errorf("unexpected %s after upload failure", stage)
+			checkVectorBatchRequest(t, req, stage)
+			switch stage {
+			case "upload":
+				contents, err := readVectorBatchUpload(req)
+				if err != nil {
+					return nil, err
+				}
+				started <- contents
+				if contents == "failed" {
+					<-releaseFailure
+					return nil, failure
+				}
+				<-releaseGood
+				return vectorBatchResponse(req, `{"id":"file_`+contents+`"}`), nil
+			case "create":
+				var body struct {
+					FileIDs []string `json:"file_ids"`
+				}
+				if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+					return nil, err
+				}
+				createdIDs = body.FileIDs
 			}
-			contents, err := readVectorBatchUpload(req)
-			if err != nil {
-				return nil, err
-			}
-			started <- contents
-			if contents == "failure" {
-				<-releaseFailure
-				return nil, failure
-			}
-			select {
-			case <-req.Context().Done():
-				return nil, req.Context().Err()
-			case <-releaseOther:
-				return vectorBatchResponse(req, `{"id":"file_other"}`), nil
-			}
+			return vectorBatchResponse(req, vectorBatchResponseBody(stage)), nil
 		})
 		go func() {
-			batch, err := service.UploadAndPoll(context.Background(), "vs_test",
-				[]openai.FileNewParams{vectorBatchUpload("failure"), vectorBatchUpload("other")}, nil, 7)
+			batch, err := service.UploadAndPoll(ctx, "vs_test",
+				[]openai.FileNewParams{vectorBatchUpload("failed"), vectorBatchUpload("good")}, nil, 7,
+				vectorBatchCallOptions()...)
 			done <- vectorBatchResult{batch, err}
 		}()
 		synctest.Wait()
 		if got := len(started); got != 2 {
 			t.Errorf("concurrent uploads started = %d, want 2", got)
 		}
+		// Resolve the index-0 failure while the index-1 upload is still blocked.
 		close(releaseFailure)
 		synctest.Wait()
-		var result vectorBatchResult
-		select {
-		case result = <-done:
-		default:
-			t.Error("failed upload did not cancel its sibling")
-			close(releaseOther)
-			result = <-done
+		// The successful sibling is not canceled by the failure: release it.
+		close(releaseGood)
+		result := <-done
+		if result.batch == nil || result.batch.ID != "batch_created" || result.batch.Status != openai.VectorStoreFileBatchStatusCompleted {
+			t.Fatalf("result batch = %#v; want completed batch retaining the successful slot", result.batch)
 		}
-		if result.batch != nil || !errors.Is(result.err, failure) || result.err.Error() != failure.Error() {
-			t.Fatalf("result = %#v, error = %v; want original upload failure", result.batch, result.err)
+		if !errors.Is(result.err, failure) {
+			t.Fatalf("result error = %v; want wrapped upload failure %v", result.err, failure)
+		}
+		// Index 0 failed and its slot rolled back to empty; index 1 kept
+		// file_good. Assembly walks slots in order and skips the empty one.
+		wantIDs := []string{"file_good"}
+		if !slices.Equal(createdIDs, wantIDs) {
+			t.Fatalf("batch file IDs = %v, want %v (failed slot excluded, slot order preserved)", createdIDs, wantIDs)
 		}
 	})
 }
@@ -421,49 +441,56 @@ func (b *vectorBatchResponseBodyTracker) Close() error {
 	return nil
 }
 
-func TestVectorStoreFileBatchHelperClosesCanceledSiblingResponse(t *testing.T) {
-	for _, withError := range []bool{false, true} {
-		t.Run(fmt.Sprintf("response_with_error=%t", withError), func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				failure := errors.New("synthetic upload failure")
-				siblingStarted := make(chan struct{})
-				body := &vectorBatchResponseBodyTracker{Reader: strings.NewReader(`{"id":"file_other"}`)}
-				service := vectorBatchService(func(req *http.Request) (*http.Response, error) {
-					stage, err := vectorBatchStage(req)
-					if err != nil {
-						return nil, err
-					}
-					if stage != "upload" {
-						t.Errorf("unexpected %s after upload failure", stage)
-						return nil, failure
-					}
-					contents, err := readVectorBatchUpload(req)
-					if err != nil {
-						return nil, err
-					}
-					if contents == "failure" {
-						<-siblingStarted
-						return nil, failure
-					}
-					close(siblingStarted)
-					<-req.Context().Done()
-					response := vectorBatchResponse(req, "")
-					response.Body = body
-					if withError {
-						return response, req.Context().Err()
-					}
-					return response, nil
-				})
-				batch, err := service.UploadAndPoll(context.Background(), "vs_test",
-					[]openai.FileNewParams{vectorBatchUpload("failure"), vectorBatchUpload("other")}, nil, 7)
-				if batch != nil || !errors.Is(err, failure) {
-					t.Errorf("batch = %#v, error = %v; want original upload failure", batch, err)
-				}
-				if body.closes != 1 {
-					t.Errorf("sibling response closed %d times, want 1", body.closes)
-				}
-			})
-		})
+func TestVectorStoreFileBatchHelperClosesFailedUploadResponseBody(t *testing.T) {
+	failureMessage := "synthetic upload failure"
+	trackedBody := &vectorBatchResponseBodyTracker{Reader: strings.NewReader(`{"error":{"message":"` + failureMessage + `"}}`)}
+	var createdIDs []string
+	service := vectorBatchService(func(req *http.Request) (*http.Response, error) {
+		stage, err := vectorBatchStage(req)
+		if err != nil {
+			return nil, err
+		}
+		switch stage {
+		case "upload":
+			contents, err := readVectorBatchUpload(req)
+			if err != nil {
+				return nil, err
+			}
+			if contents == "failed" {
+				response := vectorBatchResponse(req, `{"error":{"message":"`+failureMessage+`"}}`)
+				response.StatusCode = http.StatusInternalServerError
+				response.Body = trackedBody
+				return response, nil
+			}
+			return vectorBatchResponse(req, `{"id":"file_`+contents+`"}`), nil
+		case "create":
+			var body struct {
+				FileIDs []string `json:"file_ids"`
+			}
+			if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+				return nil, err
+			}
+			createdIDs = body.FileIDs
+		}
+		return vectorBatchResponse(req, vectorBatchResponseBody(stage)), nil
+	})
+	batch, err := service.UploadAndPoll(context.Background(), "vs_test",
+		[]openai.FileNewParams{vectorBatchUpload("failed"), vectorBatchUpload("good")}, nil, 7)
+	if err == nil {
+		t.Fatal("UploadAndPoll() error = nil, want the failed upload error")
+	}
+	var apiErr *openai.Error
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusInternalServerError || apiErr.Message != failureMessage {
+		t.Fatalf("UploadAndPoll() error = %v, want %d API error with message %q", err, http.StatusInternalServerError, failureMessage)
+	}
+	if trackedBody.closes != 1 {
+		t.Errorf("failed upload response body closed %d times, want 1", trackedBody.closes)
+	}
+	if batch == nil || batch.Status != openai.VectorStoreFileBatchStatusCompleted {
+		t.Fatalf("batch = %#v, want completed batch for the retained good slot", batch)
+	}
+	if !slices.Equal(createdIDs, []string{"file_good"}) {
+		t.Errorf("created file IDs = %v, want [file_good]", createdIDs)
 	}
 }
 
@@ -568,8 +595,10 @@ func TestVectorStoreFileBatchHelperBoundsWork(t *testing.T) {
 					close(release)
 					result := <-done
 					if fail {
-						if !errors.Is(result.err, failure) || result.batch != nil || reads != want || requests != want {
-							t.Fatalf("failure result=%v reads=%d requests=%d", result, reads, requests)
+						// Failures are isolated per slot: after release the pool
+						// drains every input instead of canceling the queue.
+						if !errors.Is(result.err, failure) || result.batch != nil || reads != count || requests != count {
+							t.Fatalf("failure result=%v reads=%d requests=%d want %d", result, reads, requests, count)
 						}
 					} else if result.err != nil || result.batch == nil || reads != count || requests != count {
 						t.Fatalf("success result=%v reads=%d requests=%d", result, reads, requests)

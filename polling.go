@@ -61,7 +61,6 @@ func pollInterval(pollIntervalMs int, raw *http.Response) time.Duration {
 // explicitly use a longer interval.
 func (r *VectorStoreFileService) PollStatus(ctx context.Context, vectorStoreID string, fileID string, pollIntervalMs int, opts ...option.RequestOption) (*VectorStoreFile, error) {
 	var raw *http.Response
-	var interval time.Duration
 	opts = append(opts, mkPollingOptions(pollIntervalMs)...)
 	opts = append(opts, option.WithResponseInto(&raw))
 	for {
@@ -72,9 +71,10 @@ func (r *VectorStoreFileService) PollStatus(ctx context.Context, vectorStoreID s
 
 		switch file.Status {
 		case VectorStoreFileStatusInProgress:
-			if interval == 0 {
-				interval = pollInterval(pollIntervalMs, raw)
-			}
+			// Re-read the server-suggested delay from every frame: the server
+			// can increase (or decrease) the backoff on later responses, and
+			// caching the first frame would keep polling at the stale cadence.
+			interval := pollInterval(pollIntervalMs, raw)
 			if err := requestconfig.WaitForDelay(ctx, interval); err != nil {
 				return nil, err
 			}
@@ -94,7 +94,6 @@ func (r *VectorStoreFileService) PollStatus(ctx context.Context, vectorStoreID s
 // explicitly use a longer interval.
 func (r *VectorStoreFileBatchService) PollStatus(ctx context.Context, vectorStoreID string, batchID string, pollIntervalMs int, opts ...option.RequestOption) (*VectorStoreFileBatch, error) {
 	var raw *http.Response
-	var interval time.Duration
 	opts = append(opts, option.WithResponseInto(&raw))
 	opts = append(opts, mkPollingOptions(pollIntervalMs)...)
 	for {
@@ -105,9 +104,9 @@ func (r *VectorStoreFileBatchService) PollStatus(ctx context.Context, vectorStor
 
 		switch batch.Status {
 		case VectorStoreFileBatchStatusInProgress:
-			if interval == 0 {
-				interval = pollInterval(pollIntervalMs, raw)
-			}
+			// Re-read the server-suggested delay from every frame rather than
+			// caching the interval computed from the first in-progress response.
+			interval := pollInterval(pollIntervalMs, raw)
 			if err := requestconfig.WaitForDelay(ctx, interval); err != nil {
 				return nil, err
 			}
